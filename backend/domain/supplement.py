@@ -1,3 +1,5 @@
+from psycopg.types.json import Jsonb
+
 from core.errors import DomainError
 
 from domain import issue_store, maps
@@ -9,13 +11,20 @@ def hold(conn,desk_id,body,operator):
         raise DomainError(422, "A crease group can occur only once in a ticket")
     edition = maps.allowed(conn,desk_id,body.edition_id,lock=True)
     groups = conn.execute(
-        "SELECT s.desk_id,s.edition_id,g.id FROM crease_groups g JOIN fold_surveys s ON s.id=g.survey_id "
+        "SELECT g.id,g.survey_id,g.revision_id,s.desk_id AS survey_desk,s.edition_id AS survey_edition,"
+        "s.active_revision_id FROM crease_groups g JOIN fold_surveys s ON s.id=g.survey_id "
         "WHERE g.id=ANY(%s)",(keys,),
     ).fetchall()
     if len(groups) != len(keys):
         raise DomainError(404,"A requested wear group is missing")
-    if any(x["desk_id"]!=desk_id or x["edition_id"]!=body.edition_id for x in groups):
+    if any(x["survey_desk"]!=desk_id or x["survey_edition"]!=body.edition_id for x in groups):
         raise DomainError(409,"A replacement ticket cannot combine fold groups from another edition or desk")
+    if any(x["revision_id"] is None or x["revision_id"] != x["active_revision_id"] for x in groups):
+        raise DomainError(
+            409,
+            "Only groups from the currently effective grouping can open a new replacement ticket; "
+            "the previous grouping has been superseded",
+        )
     affected = [p["copy_code"] for p in conn.execute(
         "SELECT DISTINCT p.copy_code FROM crease_members m JOIN scuffed_points p ON p.id=m.point_id "
         "WHERE m.group_id=ANY(%s) ORDER BY p.copy_code",(keys,),
@@ -36,6 +45,9 @@ def hold(conn,desk_id,body,operator):
         cursor.executemany("INSERT INTO issue_groups(issue_id,group_id) VALUES (%s,%s)",[(ticket,g) for g in keys])
         cursor.executemany("INSERT INTO replacement_copies(desk_id,edition_id,issue_id,copy_code) VALUES (%s,%s,%s,%s)",
                            [(desk_id,body.edition_id,ticket,copy) for copy in affected])
+    snapshot = issue_store.group_details(conn, keys)
+    conn.execute("UPDATE replacement_issues SET grouping_snapshot=%s WHERE id=%s",
+                 (Jsonb(snapshot), ticket))
     conn.execute("UPDATE desk_stock SET on_hand=on_hand-%s WHERE desk_id=%s AND edition_id=%s",
                  (len(affected),desk_id,body.edition_id))
     return issue_store.detail(conn,ticket)
@@ -45,6 +57,12 @@ def dispatch(conn,key,body,actor):
     row = issue_store.get(conn,key,lock=True)
     if row["state"]=="issued":
         return issue_store.detail(conn,key)
+    if row["state"]=="voided":
+        raise DomainError(
+            409,
+            "This ticket was voided and its stock returned when the revised grouping took effect; "
+            "it cannot be dispatched",
+        )
     edition = maps.allowed(conn,row["desk_id"],row["edition_id"])
     if row["operator_id"]==actor:
         raise DomainError(409,"A separate desk supervisor must verify replacement packing")
